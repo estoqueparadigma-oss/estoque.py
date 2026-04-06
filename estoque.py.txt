@@ -1,0 +1,247 @@
+import sqlite3
+from datetime import datetime
+import smtplib
+
+# =========================
+# TENTAR IMPORTAR FLASK (WEB)
+# =========================
+WEB_DISPONIVEL = True
+try:
+    from flask import Flask, request, redirect, render_template_string
+except ModuleNotFoundError:
+    WEB_DISPONIVEL = False
+
+# =========================
+# CONFIG EMAIL (AJUSTAR)
+# =========================
+EMAIL_REMETENTE = "seuemail@gmail.com"
+SENHA_EMAIL = "suasenha"
+EMAIL_DESTINO = "destino@gmail.com"
+
+# =========================
+# BANCO DE DADOS
+# =========================
+conn = sqlite3.connect('estoque.db', check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS produtos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_barras TEXT UNIQUE,
+    nome TEXT,
+    fabricante TEXT,
+    estoque INTEGER DEFAULT 0,
+    estoque_minimo INTEGER
+)
+''')
+
+cursor.execute('''
+CREATE TABLE IF NOT EXISTS movimentacoes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo_barras TEXT,
+    tipo TEXT,
+    quantidade INTEGER,
+    data TEXT
+)
+''')
+
+conn.commit()
+
+# =========================
+# EMAIL ALERTA
+# =========================
+
+def enviar_email(mensagem):
+    try:
+        servidor = smtplib.SMTP('smtp.gmail.com', 587)
+        servidor.starttls()
+        servidor.login(EMAIL_REMETENTE, SENHA_EMAIL)
+        servidor.sendmail(EMAIL_REMETENTE, EMAIL_DESTINO, mensagem)
+        servidor.quit()
+    except Exception as e:
+        print("Erro ao enviar email:", e)
+
+# =========================
+# FUNÇÕES
+# =========================
+
+def cadastrar_produto(codigo, nome, fabricante, minimo):
+    try:
+        cursor.execute(
+            "INSERT INTO produtos (codigo_barras, nome, fabricante, estoque_minimo) VALUES (?, ?, ?, ?)",
+            (codigo, nome, fabricante, int(minimo)),
+        )
+        conn.commit()
+        return "Produto cadastrado"
+    except sqlite3.IntegrityError:
+        return "Produto já existe"
+    except Exception as e:
+        return f"Erro: {e}"
+
+
+def entrada(codigo, qtd):
+    try:
+        qtd = int(qtd)
+    except:
+        return "Quantidade inválida"
+
+    cursor.execute("SELECT * FROM produtos WHERE codigo_barras = ?", (codigo,))
+    if not cursor.fetchone():
+        return "Produto não encontrado"
+
+    cursor.execute("UPDATE produtos SET estoque = estoque + ? WHERE codigo_barras = ?", (qtd, codigo))
+    cursor.execute(
+        "INSERT INTO movimentacoes VALUES (NULL, ?, 'ENTRADA', ?, ?)",
+        (codigo, qtd, datetime.now().isoformat()),
+    )
+    conn.commit()
+    return "Entrada realizada"
+
+
+def saida(codigo, qtd):
+    try:
+        qtd = int(qtd)
+    except:
+        return "Quantidade inválida"
+
+    cursor.execute("SELECT estoque, estoque_minimo, nome FROM produtos WHERE codigo_barras = ?", (codigo,))
+    p = cursor.fetchone()
+
+    if not p:
+        return "Produto não encontrado"
+
+    estoque, minimo, nome = p
+
+    if estoque < qtd:
+        return "Estoque insuficiente"
+
+    cursor.execute("UPDATE produtos SET estoque = estoque - ? WHERE codigo_barras = ?", (qtd, codigo))
+    cursor.execute(
+        "INSERT INTO movimentacoes VALUES (NULL, ?, 'SAIDA', ?, ?)",
+        (codigo, qtd, datetime.now().isoformat()),
+    )
+
+    conn.commit()
+
+    if estoque - qtd <= minimo:
+        enviar_email(f"ALERTA: Produto {nome} com estoque baixo!")
+
+    return "Saída realizada"
+
+
+def listar():
+    cursor.execute("SELECT codigo_barras, nome, fabricante, estoque, estoque_minimo FROM produtos")
+    return cursor.fetchall()
+
+
+def relatorio():
+    cursor.execute("SELECT codigo_barras, tipo, quantidade, data FROM movimentacoes ORDER BY data DESC")
+    return cursor.fetchall()
+
+# =========================
+# INTERFACE WEB (ERP)
+# =========================
+
+HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>ERP Estoque</title>
+<style>
+body { font-family: Arial; margin:20px; }
+input { margin:5px; padding:5px; }
+button { padding:8px; margin:5px; }
+table { border-collapse: collapse; width:100%; margin-top:20px; }
+th, td { border:1px solid #ccc; padding:8px; text-align:center; }
+th { background:#333; color:#fff; }
+.baixo { background:#ffcccc; }
+</style>
+</head>
+<body>
+<h2>Sistema de Estoque</h2>
+<form method="post" action="/acao">
+<input name="codigo" placeholder="Código">
+<input name="nome" placeholder="Nome">
+<input name="fabricante" placeholder="Fabricante">
+<input name="qtd" placeholder="Quantidade">
+<input name="minimo" placeholder="Estoque mínimo">
+<br>
+<button name="acao" value="cadastrar">Cadastrar</button>
+<button name="acao" value="entrada">Entrada</button>
+<button name="acao" value="saida">Saída</button>
+</form>
+
+<h3>Produtos</h3>
+<table>
+<tr><th>Código</th><th>Nome</th><th>Fabricante</th><th>Estoque</th><th>Mínimo</th></tr>
+{% for p in produtos %}
+<tr class="{{ 'baixo' if p[3] <= p[4] else '' }}">
+<td>{{p[0]}}</td><td>{{p[1]}}</td><td>{{p[2]}}</td><td>{{p[3]}}</td><td>{{p[4]}}</td>
+</tr>
+{% endfor %}
+</table>
+
+<h3>Movimentações</h3>
+<table>
+<tr><th>Código</th><th>Tipo</th><th>Qtd</th><th>Data</th></tr>
+{% for r in relatorio %}
+<tr>
+<td>{{r[0]}}</td><td>{{r[1]}}</td><td>{{r[2]}}</td><td>{{r[3]}}</td>
+</tr>
+{% endfor %}
+</table>
+</body>
+</html>
+"""
+
+if WEB_DISPONIVEL:
+    app = Flask(__name__)
+
+    @app.route("/")
+    def index():
+        return render_template_string(HTML, produtos=listar(), relatorio=relatorio())
+
+    @app.route("/acao", methods=["POST"])
+    def acao():
+        codigo = request.form.get("codigo")
+        nome = request.form.get("nome")
+        fabricante = request.form.get("fabricante")
+        qtd = request.form.get("qtd")
+        minimo = request.form.get("minimo")
+        acao = request.form.get("acao")
+
+        if acao == "cadastrar":
+            cadastrar_produto(codigo, nome, fabricante, minimo)
+        elif acao == "entrada":
+            entrada(codigo, qtd)
+        elif acao == "saida":
+            saida(codigo, qtd)
+
+        return redirect("/")
+
+# =========================
+# TESTES
+# =========================
+
+def rodar_testes():
+    print("--- TESTES ---")
+    print(cadastrar_produto("001", "Produto Teste", "Marca", 5))
+    print(entrada("001", 10))
+    print(saida("001", 3))
+    print(saida("001", 20))
+    print(listar())
+    print(relatorio())
+
+# =========================
+# EXECUÇÃO
+# =========================
+
+if __name__ == '__main__':
+    if WEB_DISPONIVEL:
+        print("Rodando sistema web em http://127.0.0.1:5000")
+        app.run(debug=True)
+    else:
+        print("Flask não instalado → rodando testes")
+        rodar_testes()
+
+    conn.close()
